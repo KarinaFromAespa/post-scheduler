@@ -301,13 +301,37 @@ class PlannerRepository(context: Context) {
 
     suspend fun publishNow(post: Post) {
         dao.upsert(post.copy(status = PostStatus.PUBLISHING))
+        val backendId = post.backendId
+        if (backendId == null) {
+            val reason = "Not synced to backend yet"
+            dao.upsert(post.copy(status = PostStatus.FAILED, failureReason = reason))
+            throw Exception(reason)
+        }
         runCatching {
-            val backendId = post.backendId ?: error("Not synced to backend yet")
             api().publishNow(backendId)
             dao.upsert(post.copy(status = PostStatus.PUBLISHED))
         }.onFailure { e ->
-            dao.upsert(post.copy(status = PostStatus.FAILED, failureReason = e.message))
-            throw e
+            // The publish request may have reached the backend and
+            // succeeded while its response was lost (connection abort /
+            // timeout). The post is then live on Facebook, but the app
+            // only saw the error — the old code marked it FAILED and the
+            // user saw "Backend unreachable" for a post that went out.
+            // Re-check the real status before calling it failed.
+            val confirmed = runCatching {
+                api().allPosts().firstOrNull { it.id == backendId }
+            }.getOrNull()
+            if (confirmed != null && confirmed.status.equals("published", ignoreCase = true)) {
+                dao.deleteDuplicatesForBackendId(confirmed.id)
+                dao.upsert(confirmed.toLocal())
+                return
+            }
+            val reason = if (confirmed == null) {
+                "Publish status could not be confirmed — the connection dropped. Check the Page, or pull to refresh."
+            } else {
+                e.message
+            }
+            dao.upsert(post.copy(status = PostStatus.FAILED, failureReason = reason))
+            throw Exception(reason)
         }
     }
 
