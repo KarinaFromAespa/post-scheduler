@@ -255,6 +255,12 @@ app.patch('/api/posts/:id', (req, res) => {
 app.post('/api/posts/:id/publish-now', async (req, res) => {
   const post = store.getPost(req.params.id);
   if (!post) return res.status(404).json({ error: 'not found' });
+  // Idempotent: a publish-now whose response was lost (connection abort)
+  // is retried by the app — without this guard the retry publishes a
+  // duplicate to Facebook. An already-published post just returns itself.
+  if (post.status === 'published' && post.facebookPostId) {
+    return res.json(toDto(post));
+  }
   const done = await publisher.publishOne(post);
   res.json(toDto(done));
 });
