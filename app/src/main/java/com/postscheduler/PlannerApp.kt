@@ -25,6 +25,11 @@ class PlannerApp : Application(), ImageLoaderFactory {
         val appId = getString(R.string.facebook_app_id)
         val clientToken = getString(R.string.facebook_client_token)
         if (appId != "0" && clientToken.isNotBlank() && clientToken != "0") {
+            // The SDK silently defaults to the oldest usable Graph API
+            // version when none is set — v16.0, which Meta removed in
+            // May 2025 — so the app's Graph calls ran on Meta's silent
+            // auto-upgrade. Pin the version before initializing.
+            FacebookSdk.setGraphApiVersion("v27.0")
             FacebookSdk.sdkInitialize(this)
         }
     }

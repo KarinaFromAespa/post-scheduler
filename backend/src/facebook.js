@@ -1,4 +1,5 @@
-const GRAPH = 'https://graph.facebook.com/v23.0';
+const fs = require('fs');
+const GRAPH = 'https://graph.facebook.com/v27.0';
 const store = require('./store');
 
 function envConfigured() {
@@ -51,8 +52,39 @@ async function graph(path, { params = {}, method = 'GET', token } = {}) {
     clearTimeout(timer);
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error?.message || `Facebook API ${res.status}`);
+  if (!res.ok) {
+    // Attach the HTTP status and Facebook's error code to the thrown
+    // error, so the publisher can tell a transient failure (timeout,
+    // 5xx, rate-limit) from a permanent one (validation, bad token)
+    // and only retry the transient ones.
+    const err = new Error(data?.error?.message || `Facebook API ${res.status}`);
+    err.status = res.status;
+    if (typeof data?.error?.code === 'number') err.code = data.error.code;
+    if (typeof data?.error?.error_subcode === 'number') err.subcode = data.error.error_subcode;
+    throw err;
+  }
   return data;
+}
+
+// Verify a Facebook user token for the web proxy: the token must belong
+// to a user who manages one of the Pages connected to this backend. The
+// Netlify Function calls this before proxying any /api/* request, so the
+// proxy is not an open relay — a caller needs a real Facebook login that
+// manages the connected Page, not just any token. Returns the matching
+// Page id, or null.
+async function verifyUserToken(userToken) {
+  if (!userToken || typeof userToken !== 'string') return null;
+  let accounts;
+  try {
+    accounts = await graph('/me/accounts', { params: { fields: 'id' }, token: userToken });
+  } catch { return null; }
+  const managed = new Set((accounts?.data || []).map((p) => p.id));
+  if (managed.size === 0) return null;
+  const connected = store.allPages().map((p) => p.id);
+  for (const id of connected) {
+    if (managed.has(id)) return id;
+  }
+  return null;
 }
 
 // Revoke a Page access token at Facebook: DELETE /{page-id}/permissions
@@ -86,7 +118,8 @@ async function publishPost(post, mediaFiles) {
     const body = await graph(`/${page.id}/feed`, { params, method: 'POST', token: page.token });
     return { ok: true, facebookPostId: body.id };
   }
-  if (post.type === 'reel' || mediaFiles[0].mimetype.startsWith('video/')) {
+  if (post.type === 'reel') return publishReel(post, mediaFiles, page);
+  if (mediaFiles[0].mimetype.startsWith('video/')) {
     const body = await graph(`/${page.id}/videos`, {
       params: { ...params, file_url: mediaFiles[0].url, description: post.caption },
       method: 'POST', token: page.token,
@@ -160,9 +193,8 @@ async function publishVideoStory(file, page) {
       method: 'POST',
       headers: {
         Authorization: `OAuth ${page.token}`,
-        Offset: '0',
-        'Content-Length': String(bytes.length),
-        'X-Entity-Length': String(bytes.length),
+        offset: '0',
+        file_size: String(bytes.length),
         'Content-Type': file.mimetype || 'video/mp4',
       },
       body: bytes,
@@ -198,6 +230,95 @@ async function publishVideoStory(file, page) {
     params: { upload_phase: 'finish', video_id: videoId }, method: 'POST', token: page.token,
   });
   return { ok: true, facebookPostId: finish.post_id };
+}
+
+// Reels are NOT ordinary feed videos. Publishing a video to /{page-id}/videos
+// makes a feed video — it never appears in the Reels tab. A real Reel uses
+// the dedicated video_reels edge, in the same three-phase shape as a video
+// story: start a session, upload the bytes to the returned upload URL, poll
+// until the upload is complete, then finish with video_state=PUBLISHED and
+// the caption as description. The finish call returns the Reel's post id.
+// Reels are vertical (9:16), 3-90 seconds, at least 540x960, 24-60fps, and
+// a Page can publish at most 30 via the API in 24 hours. The duration is
+// checked here with ffprobe when it is available; a missing ffprobe never
+// blocks the publish (Facebook enforces the rest and returns a clear error).
+async function publishReel(post, mediaFiles, page) {
+  const file = mediaFiles[0];
+  if (!file || !file.mimetype.startsWith('video/')) {
+    return { ok: false, reason: 'A Reel needs one video' };
+  }
+  try {
+    const { execFile } = require('child_process');
+    const probe = await new Promise((resolve) => {
+      execFile('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', file.path], (err, stdout) => {
+        resolve(err ? null : Number(stdout));
+      });
+    });
+    if (probe !== null && Number.isFinite(probe) && (probe < 3 || probe > 90)) {
+      return { ok: false, reason: `A Reel must be 3-90 seconds (this video is ${Math.round(probe)}s)` };
+    }
+  } catch { /* ffprobe missing or unreadable — Facebook enforces the limit */ }
+  const start = await graph(`/${page.id}/video_reels`, {
+    params: { upload_phase: 'start' }, method: 'POST', token: page.token,
+  });
+  const videoId = start.video_id;
+  const uploadUrl = start.upload_url;
+  if (!videoId || !uploadUrl) throw new Error('Facebook did not start a Reel upload session');
+  let bytes;
+  if (file.path) {
+    bytes = fs.readFileSync(file.path);
+  } else {
+    const fileRes = await fetch(file.url, { signal: AbortSignal.timeout(60 * 1000) });
+    if (!fileRes.ok) throw new Error(`Could not read the Reel video (${fileRes.status})`);
+    bytes = Buffer.from(await fileRes.arrayBuffer());
+  }
+  const uploadCtrl = new AbortController();
+  const uploadTimer = setTimeout(() => uploadCtrl.abort(), 120 * 1000);
+  let uploadRes;
+  try {
+    uploadRes = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `OAuth ${page.token}`,
+        offset: '0',
+        file_size: String(bytes.length),
+        'Content-Type': file.mimetype || 'video/mp4',
+      },
+      body: bytes,
+      signal: uploadCtrl.signal,
+      duplex: 'half',
+    });
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('Reel upload timed out (120s)');
+    throw e;
+  } finally {
+    clearTimeout(uploadTimer);
+  }
+  const uploadBody = await uploadRes.json().catch(() => ({}));
+  if (!uploadRes.ok) {
+    throw new Error(uploadBody?.error?.message || uploadBody?.debug_info?.message || `Reel upload failed (${uploadRes.status})`);
+  }
+  const deadline = Date.now() + 60 * 1000;
+  for (;;) {
+    const status = await graph(`/${videoId}`, {
+      params: { fields: 'status' }, token: page.token,
+    });
+    const phase = status?.status?.uploading_phase?.status;
+    if (phase === 'complete') break;
+    if (phase === 'error') throw new Error('Facebook failed to receive the Reel video');
+    if (Date.now() > deadline) throw new Error('Timed out waiting for Facebook to receive the Reel video');
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+  }
+  const finish = await graph(`/${page.id}/video_reels`, {
+    params: {
+      upload_phase: 'finish',
+      video_id: videoId,
+      video_state: 'PUBLISHED',
+      description: post.caption || '',
+    },
+    method: 'POST', token: page.token,
+  });
+  return { ok: true, facebookPostId: finish.post_id || finish.id };
 }
 
 // Exchange a short-lived Page token for a long-lived one (60 days). Needs
@@ -262,19 +383,26 @@ async function insights(pageId) {
   const now = new Date();
   const since = Math.floor(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 1000);
   const until = Math.floor(Date.now() / 1000);
-  for (const metric of ['content_monetization_earnings', 'monetization_approximate_earnings']) {
-    try {
-      const res = await graph(`/${page.id}/insights`, {
-        params: { metric, period: 'day', since, until },
-        token: page.token,
-      });
-      const days = res.data?.[0]?.values || [];
-      if (days.length > 0) monetized = true;
-      for (const d of days) {
-        total = (total ?? 0) + earningsAmount(d.value);
-      }
-    } catch { /* try the other metric */ }
-  }
+  // monetization_approximate_earnings is the aggregate total across
+  // revenue sources, already including the content-monetization program's
+  // earnings — so it is the monthly total on its own. Summing it with
+  // content_monetization_earnings counted that revenue twice. Only the
+  // aggregate is summed here.
+  try {
+    const res = await graph(`/${page.id}/insights`, {
+      params: { metric: 'monetization_approximate_earnings', period: 'day', since, until },
+      token: page.token,
+    });
+    const days = res.data?.[0]?.values || [];
+    for (const d of days) {
+      const amount = earningsAmount(d.value);
+      total = (total ?? 0) + amount;
+      if (amount > 0) monetized = true;
+    }
+  } catch { /* no earnings data — total stays null */ }
+  // A non-enrolled Page returns daily buckets of 0, which used to read
+  // as monetized=true with $0.00. Only a non-zero total counts as
+  // monetized.
   if (monetized) total = total ?? 0;
   return {
     monetized,
@@ -285,4 +413,4 @@ async function insights(pageId) {
   };
 }
 
-module.exports = { configured, publishPost, insights, exchangeLongLivedToken, pagePictureUrl, revokePageToken };
+module.exports = { configured, publishPost, insights, exchangeLongLivedToken, pagePictureUrl, revokePageToken, verifyUserToken };

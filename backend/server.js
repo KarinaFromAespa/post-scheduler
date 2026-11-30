@@ -23,23 +23,30 @@ app.use('/uploads', express.static(path.join(__dirname, 'uploads'), {
 
 // API key auth: every /api/* call must send X-Api-Key matching the
 // API_KEY env var. /uploads stays public (Facebook fetches media from it
-// with no key) and /health + / stay public for monitoring. When no
-// API_KEY is set the check is skipped, so a missing env var can't lock
-// the backend out — set API_KEY on the VM to enforce it.
+// with no key) and /health + / stay public for monitoring. Fail closed:
+// if API_KEY is not set, every /api/* call gets a 500 instead of being
+// let through unauthenticated — a missing env var must never silently
+// open the backend. The key is compared by SHA-256 hash so the
+// timing-safe compare never leaks the key's length.
 const API_KEY = process.env.API_KEY || null;
+const API_KEY_HASH = API_KEY ? crypto.createHash('sha256').update(API_KEY).digest() : null;
 // Facebook posts allow up to 63,206 characters; the backend matches that
 // limit instead of imposing its own shorter one.
 const MAX_CAPTION_CHARS = 63206;
 app.use('/api', (req, res, next) => {
-  if (!API_KEY) return next();
+  if (!API_KEY_HASH) return res.status(500).json({ error: 'server misconfigured: API_KEY is not set' });
   const supplied = req.headers['x-api-key'];
   if (typeof supplied === 'string' && supplied.length > 0) {
-    const a = Buffer.from(supplied);
-    const b = Buffer.from(API_KEY);
-    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return next();
+    const suppliedHash = crypto.createHash('sha256').update(supplied).digest();
+    if (crypto.timingSafeEqual(suppliedHash, API_KEY_HASH)) return next();
   }
   return res.status(401).json({ error: 'API key required' });
 });
+
+// Async routes: Express 4 does not forward a rejected promise to the
+// error handler — an uncaught rejection crashes the process. Wrap every
+// async route so a throw becomes a JSON error instead of a crash.
+const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 const PORT = Number(process.env.PORT || 3000);
 const TYPES = new Set(['post', 'reel', 'story']);
@@ -99,10 +106,17 @@ app.post('/api/posts', (req, res) => {
   if (scheduledAt && Number.isNaN(Date.parse(scheduledAt))) {
     return res.status(400).json({ error: 'scheduledAt must be ISO-8601' });
   }
+  // Same 2-minute rule as PATCH: a post created as scheduled needs a
+  // time at least 2 minutes ahead, otherwise the next tick would publish
+  // it immediately. publishNow and drafts are exempt.
+  const createStatus = publishNow ? 'publishing' : (STATUSES.has(status) ? status : (scheduledAt ? 'scheduled' : 'draft'));
+  if (createStatus === 'scheduled' && Date.parse(scheduledAt) < Date.now() + 2 * 60 * 1000) {
+    return res.status(400).json({ error: 'Pick a time at least 2 minutes ahead.' });
+  }
   const post = {
     id: crypto.randomUUID(), type, caption: caption.trim(),
     hashtags: hashtags || null, scheduledAt: scheduledAt || null,
-    status: publishNow ? 'publishing' : (STATUSES.has(status) ? status : (scheduledAt ? 'scheduled' : 'draft')),
+    status: createStatus,
     failureReason: null, facebookPostId: null,
     // Files already uploaded in the background are claimed into the post.
     mediaFiles: store.claimTempMedia(tempMediaIds),
@@ -131,7 +145,7 @@ app.delete('/api/posts/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/posts/:id/media', media.upload.single('file'), async (req, res) => {
+app.post('/api/posts/:id/media', media.upload.single('file'), asyncHandler(async (req, res) => {
   const post = store.getPost(req.params.id);
   if (!post) return res.status(404).json({ error: 'not found' });
   if (!req.file) return res.status(400).json({ error: 'file is required' });
@@ -140,7 +154,7 @@ app.post('/api/posts/:id/media', media.upload.single('file'), async (req, res) =
   post.updatedAt = new Date().toISOString();
   store.upsertPost(post);
   res.json(toDto(post));
-});
+}));
 
 // Replace the media of a post (used when editing: clear the old photos so
 // the client can upload replacements). Deletes the files from disk.
@@ -161,7 +175,7 @@ app.delete('/api/posts/:id/media', (req, res) => {
 // A picked photo is uploaded before the post exists, so saving never
 // waits on an upload. It waits here until the post is saved (POST/PATCH
 // with tempMediaIds claims it), the user removes it, or it expires.
-app.post('/api/media/temp', media.upload.single('file'), async (req, res) => {
+app.post('/api/media/temp', media.upload.single('file'), asyncHandler(async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'file is required' });
   const entry = await media.addTempMedia(req.file);
   store.addTempMedia(entry);
@@ -171,7 +185,7 @@ app.post('/api/media/temp', media.upload.single('file'), async (req, res) => {
     url: media.tempMediaUrl(entry),
     ...(pUrl ? { posterUrl: pUrl } : {}),
   });
-});
+}));
 
 // Remove a staged file the user took off before saving. A missing id is
 // not an error — the client may retry.
@@ -252,7 +266,7 @@ app.patch('/api/posts/:id', (req, res) => {
   res.json(toDto(post));
 });
 
-app.post('/api/posts/:id/publish-now', async (req, res) => {
+app.post('/api/posts/:id/publish-now', asyncHandler(async (req, res) => {
   const post = store.getPost(req.params.id);
   if (!post) return res.status(404).json({ error: 'not found' });
   // Idempotent: a publish-now whose response was lost (connection abort)
@@ -263,13 +277,13 @@ app.post('/api/posts/:id/publish-now', async (req, res) => {
   }
   const done = await publisher.publishOne(post);
   res.json(toDto(done));
-});
+}));
 
 app.get('/api/queue/state', (req, res) => res.json({ paused: store.isQueuePaused() }));
 app.post('/api/queue/pause', (req, res) => res.json({ paused: store.setQueuePaused(true) }));
 app.post('/api/queue/resume', (req, res) => res.json({ paused: store.setQueuePaused(false) }));
 
-app.get('/api/pages', async (req, res) => {
+app.get('/api/pages', asyncHandler(async (req, res) => {
   const pages = store.allPages();
   // Fill in a missing profile picture for pages connected before the
   // picture was stored (e.g. connected with the old app/website build).
@@ -281,7 +295,7 @@ app.get('/api/pages', async (req, res) => {
     }
   }
   res.json(store.allPages().map(toPageDto));
-});
+}));
 
 app.post('/api/pages/connect', async (req, res) => {
   const { pageId, pageName, accessToken, pictureUrl } = req.body || {};
@@ -322,8 +336,37 @@ app.delete('/api/pages/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/insights', async (req, res) => {
+app.get('/api/insights', asyncHandler(async (req, res) => {
   res.json(await facebook.insights(req.query.pageId || null));
+}));
+
+// Caller verification for the Netlify Function proxy. The Function sends
+// the browser's Facebook user token here (with the API key) before it
+// proxies any /api/* request, so the proxy is not an open relay: only a
+// caller whose token manages a connected Page gets through. This endpoint
+// is itself behind the API-key check, so only the Function can call it.
+app.post('/api/auth/verify', asyncHandler(async (req, res) => {
+  const { userToken } = req.body || {};
+  const pageId = await facebook.verifyUserToken(userToken);
+  if (!pageId) return res.status(401).json({ error: 'not authorized' });
+  return res.json({ ok: true, pageId });
+}));
+
+// Final error handler (must be last, after all routes): every error
+// becomes JSON, never an HTML stack page. Multer and body-parser errors
+// get a clear 413/400; anything else is a 500 without leaking a stack.
+app.use((err, req, res, next) => {
+  if (err && err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ error: 'file is too large (max 200 MB)' });
+  }
+  if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+    return res.status(413).json({ error: 'request body is too large' });
+  }
+  if (err && err instanceof SyntaxError) {
+    return res.status(400).json({ error: 'request body is not valid JSON' });
+  }
+  console.error('[error]', req.method, req.path, err && err.message);
+  return res.status(500).json({ error: 'internal error' });
 });
 
 // Temp-media orphan sweep. A staged file the user never saved (picked a
@@ -345,11 +388,21 @@ function sweepTempMedia() {
     }
   }
   // Unreferenced local files older than the window (store lost track).
+  // Posters are separate files (<name>-poster.jpg, stored as
+  // entry.posterPath) — they must be referenced too, or the sweep deletes
+  // every video poster older than 2 hours while the DTO still advertises
+  // its posterUrl.
   const referenced = new Set();
   for (const p of store.allPosts()) {
-    for (const f of p.mediaFiles || []) referenced.add(path.basename(f.path || ''));
+    for (const f of p.mediaFiles || []) {
+      referenced.add(path.basename(f.path || ''));
+      if (f.posterPath) referenced.add(path.basename(f.posterPath));
+    }
   }
-  for (const t of store.allTempMedia()) referenced.add(path.basename(t.path || ''));
+  for (const t of store.allTempMedia()) {
+    referenced.add(path.basename(t.path || ''));
+    if (t.posterPath) referenced.add(path.basename(t.posterPath));
+  }
   try {
     for (const name of require('fs').readdirSync(UPLOAD_DIR)) {
       if (referenced.has(name)) continue;
@@ -377,12 +430,30 @@ function pruneOldPosts() {
     if (Date.parse(p.updatedAt || p.createdAt || 0) >= cutoff) continue;
     ids.push(p.id);
   }
-  for (const id of ids) store.deletePost(id);
+  for (const id of ids) {
+    const post = store.getPost(id);
+    if (post) media.deleteMedia(post);
+    store.deletePost(id);
+  }
   if (ids.length > 0) console.log(`[store] retention pruned ${ids.length} post(s) older than 30 days`);
 }
 
 async function start() {
   await store.init();
+  // A post stuck in "publishing" never recovers by itself: duePosts()
+  // only picks "scheduled", PATCH rejects "publishing", and a crash or
+  // restart mid-publish leaves it wedged. Reset any that survived a
+  // restart to failed, so the user can retry or delete them.
+  for (const p of store.allPosts()) {
+    if (p.status === 'publishing') {
+      store.upsertPost({
+        ...p, status: 'failed',
+        failureReason: 'interrupted by restart',
+        updatedAt: new Date().toISOString(),
+      });
+      console.log(`[store] reset stuck publishing post ${p.id} to failed`);
+    }
+  }
   // Restore any local media file that is missing (e.g. after a VM rebuild)
   // from the Oracle bucket, so /uploads keeps serving it.
   for (const post of store.allPosts()) {
@@ -404,4 +475,10 @@ async function start() {
 start().catch((e) => {
   console.error('backend failed to start:', e);
   process.exit(1);
+});
+
+// Defence in depth: an unhandled rejection anywhere else (a DB write,
+// a bucket call) must not take the whole process down silently.
+process.on('unhandledRejection', (e) => {
+  console.error('[unhandledRejection]', e && e.message ? e.message : e);
 });

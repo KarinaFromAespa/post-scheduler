@@ -4,13 +4,13 @@ CREATE TABLE posts (
   id VARCHAR2(36) PRIMARY KEY,
   type VARCHAR2(20) NOT NULL,
   caption CLOB DEFAULT '',
-  hashtags VARCHAR2(4000),
+  hashtags CLOB,
   scheduled_at TIMESTAMP,
   status VARCHAR2(20) NOT NULL,
   failure_reason VARCHAR2(4000),
   facebook_post_id VARCHAR2(100),
   page_id VARCHAR2(50),
-  media_files VARCHAR2(4000) DEFAULT '[]',
+  media_files CLOB DEFAULT '[]',
   created_at TIMESTAMP NOT NULL,
   updated_at TIMESTAMP NOT NULL
 );
