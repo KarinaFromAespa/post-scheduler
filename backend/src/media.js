@@ -82,9 +82,23 @@ function deletePoster(entry) {
   }
 }
 
+const ALLOWED_UPLOAD_MIMES = new Set([
+  'image/jpeg', 'image/png', 'image/gif', 'image/webp',
+  'video/mp4', 'video/quicktime', 'video/webm',
+]);
+
 const upload = multer({
   dest: UPLOAD_DIR,
   limits: { fileSize: 200 * 1024 * 1024 },
+  // Only photos and videos are accepted. Anything else is rejected
+  // before it is written — the backend stores media on disk and in two
+  // buckets, and runs ffmpeg on videos, so arbitrary files must not
+  // reach either. The client's real MIME type is checked (not the
+  // filename); a mismatch is caught again by detectMime on read.
+  fileFilter: (req, file, cb) => {
+    if (ALLOWED_UPLOAD_MIMES.has(file.mimetype)) return cb(null, true);
+    cb(new Error('unsupported media type — only JPEG, PNG, GIF, WebP photos and MP4/MOV/WebM videos are accepted'));
+  },
 });
 
 function publicBaseUrl() {

@@ -32,7 +32,14 @@ async function graph(path, { params = {}, method = 'GET', token } = {}) {
   } else {
     body = new URLSearchParams(params);
   }
-  if (token) url.searchParams.set('access_token', token);
+  // The access token goes in the Authorization header, not the URL
+  // query string — a query-string token lands in server logs, and in
+  // the browser case in history. (The video-upload calls below use
+  // `Authorization: OAuth` for the upload endpoint, which is its own
+  // documented scheme.)
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (body) headers['Content-Type'] = 'application/x-www-form-urlencoded';
   // No timeout means a hung Facebook connection sticks the publisher on
   // one post forever (the video-story poll only checks its deadline after
   // a fetch returns). 30s is generous for a Graph call.
@@ -42,7 +49,8 @@ async function graph(path, { params = {}, method = 'GET', token } = {}) {
   try {
     res = await fetch(url, {
       method,
-      ...(body ? { body, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } } : {}),
+      ...(body ? { body } : {}),
+      headers,
       signal: ctrl.signal,
     });
   } catch (e) {

@@ -193,7 +193,15 @@ class PageViewModel(app: Application) : AndroidViewModel(app) {
 
     fun saveBackendUrl(url: String) = viewModelScope.launch {
         if (url.isBlank()) return@launch
-        repo.setBackendUrl(url)
+        // Only https:// backend URLs are honoured — an http:// URL would
+        // send the Facebook Page token and the API key unencrypted.
+        // (The website enforces the same rule; the app must too.)
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("https://", ignoreCase = true)) {
+            _error.value = "Backend URL must start with https:// — an http:// URL would send your Facebook token unencrypted."
+            return@launch
+        }
+        repo.setBackendUrl(trimmed)
         refresh()
     }
 

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Forbid cleartext traffic app-wide. The backend URL must be https://
+     (enforced again in PageViewModel.saveBackendUrl) so the Facebook Page
+     token and the API key are never sent unencrypted. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

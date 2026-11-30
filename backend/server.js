@@ -1,6 +1,8 @@
 require('dotenv').config();
 const crypto = require('crypto');
 const express = require('express');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
 const path = require('path');
 const store = require('./src/store');
 const media = require('./src/media');
@@ -8,6 +10,22 @@ const publisher = require('./src/publisher');
 const facebook = require('./src/facebook');
 
 const app = express();
+// Security headers on every response. CSP is off: this is an API and a
+// media server, not a browser page, and a default CSP could interfere
+// with /uploads. The other headers (nosniff, frameguard, etc.) apply.
+app.use(helmet({ contentSecurityPolicy: false }));
+// Rate limit /api/*: the backend is publicly reachable and the API key
+// is the only gate, so a caller (or a retry loop) must not be able to
+// hammer it without limit and burn the Facebook BUC budget. Generous
+// for the single user (300 req / 15 min per IP); excess gets a 429.
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 300,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'too many requests — slow down' },
+});
+app.use('/api', apiLimiter);
 app.use(express.json({ limit: '1mb' }));
 // Serve media with its real Content-Type. The stored files have no
 // extension, so express.static would serve everything as
@@ -71,8 +89,6 @@ function toPageDto(p) {
 
 app.get('/health', (req, res) => res.json({
   ok: true, queuePaused: store.isQueuePaused(),
-  facebookConfigured: facebook.configured(),
-  counts: { queued: store.allPosts().filter((p) => p.status === 'scheduled').length },
 }));
 
 app.get('/', (req, res) => res.json({ name: 'facebook-post-planner-backend', version: '1.0.0' }));
@@ -351,6 +367,54 @@ app.post('/api/auth/verify', asyncHandler(async (req, res) => {
   if (!pageId) return res.status(401).json({ error: 'not authorized' });
   return res.json({ ok: true, pageId });
 }));
+
+// Facebook user-data-deletion callback. When a user asks Facebook to
+// delete their data, Facebook POSTs a signed_request here. The signature
+// is HMAC-SHA256 of the payload with the App Secret, so only Facebook
+// can call this. This is a single-user app, so a valid request deletes
+// ALL stored data (Pages, posts, media) and returns the confirmation
+// Facebook requires. Register this URL in the App Dashboard → Facebook
+// Login → Settings → "User Data Deletion". Without FB_APP_SECRET set,
+// the signature cannot be verified and the request is rejected.
+app.post('/data-deletion', (req, res) => {
+  const appSecret = process.env.FB_APP_SECRET || '';
+  if (!appSecret) return res.status(500).json({ error: 'server misconfigured: FB_APP_SECRET is not set' });
+  const signed = (req.body && req.body.signed_request) || '';
+  const parts = typeof signed === 'string' ? signed.split('.') : [];
+  if (parts.length !== 2) return res.status(400).json({ error: 'signed_request is required' });
+  const [sigB64, payloadB64] = parts;
+  const expected = crypto.createHmac('sha256', appSecret).update(payloadB64).digest();
+  const actual = Buffer.from(sigB64.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+  if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) {
+    return res.status(401).json({ error: 'invalid signed_request' });
+  }
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(payloadB64.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+  } catch {
+    return res.status(400).json({ error: 'invalid signed_request payload' });
+  }
+  const userId = payload.user_id || 'unknown';
+  // Delete everything: Pages (revoking their tokens first so they can
+  // never publish again), posts + media, and temp staging.
+  for (const p of store.allPages()) {
+    if (p.accessToken) {
+      facebook.revokePageToken(p.id, p.accessToken).catch(() => { /* best-effort */ });
+    }
+    store.deletePage(p.id);
+  }
+  for (const post of store.allPosts()) {
+    media.deleteMedia(post);
+    store.deletePost(post.id);
+  }
+  for (const t of store.allTempMedia()) store.removeTempMedia(t.id);
+  const code = crypto.randomUUID();
+  console.log('[data-deletion] deleted all data for Facebook user', userId, 'confirmation', code);
+  return res.json({
+    url: `https://postschedulerapp.duckdns.org/data-deletion-status?code=${code}`,
+    confirmation_code: code,
+  });
+});
 
 // Final error handler (must be last, after all routes): every error
 // becomes JSON, never an HTML stack page. Multer and body-parser errors

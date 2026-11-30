@@ -10,6 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const oracleDb = require('./db/oracle');
 const neonDb = require('./db/neon');
+const { encryptToken, decryptToken } = require('./tokenCrypto');
 
 const DATA_FILE = path.join(__dirname, '..', 'data', 'planner.json');
 
@@ -147,14 +148,22 @@ module.exports = {
   },
   // Connected Pages (from POST /api/pages/connect). Tokens live here so the
   // publisher can post as the Page the user picked; never log or expose them.
-  allPages: () => state.pages,
-  getPage: (id) => state.pages.find((p) => p.id === id),
+  // The token is stored ENCRYPTED (see tokenCrypto) in state/JSON/DBs and
+  // decrypted only on read, so a stolen data file or database dump does
+  // not hand over a live Page token. allPages/getPage return copies with
+  // the token decrypted; the stored state always holds the encrypted form.
+  allPages: () => state.pages.map((p) => ({ ...p, accessToken: decryptToken(p.accessToken) })),
+  getPage: (id) => {
+    const p = state.pages.find((x) => x.id === id);
+    return p ? { ...p, accessToken: decryptToken(p.accessToken) } : undefined;
+  },
   upsertPage: (page) => {
+    const stored = { ...page, accessToken: encryptToken(page.accessToken) };
     const i = state.pages.findIndex((p) => p.id === page.id);
-    if (i >= 0) state.pages[i] = page; else state.pages.push(page);
+    if (i >= 0) state.pages[i] = stored; else state.pages.push(stored);
     saveJson(state);
-    queueDb(() => dbUpsertPage(page));
-    return page;
+    queueDb(() => dbUpsertPage(stored));
+    return stored;
   },
   deletePage: (id) => {
     state.pages = state.pages.filter((p) => p.id !== id);
