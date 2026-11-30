@@ -80,6 +80,14 @@ async function graph(path, { params = {}, method = 'GET', token } = {}) {
 // proxy is not an open relay — a caller needs a real Facebook login that
 // manages the connected Page, not just any token. Returns the matching
 // Page id, or null.
+//
+// Bootstrap: when the backend holds NO connected Pages at all (fresh
+// install, or the page store was lost), the strict check can never pass —
+// every request, including the one that connects the first Page, is
+// rejected, and the scheduler is deadlocked with no way back in through
+// the UI. In that state only, accept any login that manages at least one
+// Page, so the first Page can be connected. As soon as one Page is
+// connected, the strict check below applies again.
 async function verifyUserToken(userToken) {
   if (!userToken || typeof userToken !== 'string') return null;
   let accounts;
@@ -89,6 +97,7 @@ async function verifyUserToken(userToken) {
   const managed = new Set((accounts?.data || []).map((p) => p.id));
   if (managed.size === 0) return null;
   const connected = store.allPages().map((p) => p.id);
+  if (connected.length === 0) return [...managed][0];
   for (const id of connected) {
     if (managed.has(id)) return id;
   }
