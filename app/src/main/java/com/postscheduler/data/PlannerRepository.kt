@@ -11,6 +11,7 @@ import com.postscheduler.data.remote.ApiFactory
 import com.postscheduler.data.remote.CreatePostRequest
 import com.postscheduler.data.remote.InsightsDto
 import com.postscheduler.data.remote.PlannerApi
+import com.postscheduler.data.remote.PostDto
 import com.postscheduler.data.remote.toApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flatMapLatest
@@ -157,6 +158,71 @@ class PlannerRepository(context: Context) {
     suspend fun deleteTempMedia(tempId: String) {
         runCatching { api().deleteTempMedia(tempId) }
     }
+
+    // The unsaved composer, snapshotted durably so a sudden close (app
+    // killed, swiped away) does not lose staged uploads. scheduledAt is
+    // only kept when the user explicitly picked a time — the default
+    // next-hour slot is not a choice, so a recovered draft has no time.
+    data class PendingComposer(
+        val type: PostType,
+        val caption: String,
+        val scheduledAtMillis: Long?,
+        val pageId: String?,
+        val tempMediaIds: List<String>
+    )
+
+    suspend fun savePendingComposer(pending: PendingComposer?) {
+        if (pending == null) {
+            settings.savePendingComposer(null)
+            return
+        }
+        val json = JSONObject().apply {
+            put("type", pending.type.name)
+            put("caption", pending.caption)
+            if (pending.scheduledAtMillis != null) put("scheduledAt", pending.scheduledAtMillis)
+            else put("scheduledAt", JSONObject.NULL)
+            put("pageId", pending.pageId ?: JSONObject.NULL)
+            put("tempMediaIds", org.json.JSONArray(pending.tempMediaIds))
+        }.toString()
+        settings.savePendingComposer(json)
+    }
+
+    suspend fun pendingComposer(): PendingComposer? {
+        val raw = settings.pendingComposerJson() ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            PendingComposer(
+                type = PostType.valueOf(o.optString("type", "POST")),
+                caption = o.optString("caption", ""),
+                scheduledAtMillis = if (o.isNull("scheduledAt")) null else o.optLong("scheduledAt"),
+                pageId = if (o.isNull("pageId")) null else o.optString("pageId"),
+                tempMediaIds = o.optJSONArray("tempMediaIds")?.let { arr ->
+                    List(arr.length()) { arr.getString(it) }
+                } ?: emptyList()
+            )
+        }.getOrNull()
+    }
+
+    // Create a draft directly on the backend (no local row first), used
+    // by sudden-close recovery. Returns the created DTO, or null when
+    // the backend is unreachable — the caller keeps the snapshot and
+    // retries on the next launch.
+    suspend fun createRemoteDraft(
+        type: PostType,
+        caption: String,
+        tempMediaIds: List<String>,
+        scheduledAtMillis: Long?,
+        pageId: String?
+    ): PostDto? = runCatching {
+        api().createPost(
+            CreatePostRequest(
+                type = type.toApi(), caption = caption, hashtags = null,
+                scheduledAt = scheduledAtMillis?.let { iso(it) },
+                status = "draft", publishNow = false, pageId = pageId,
+                tempMediaIds = tempMediaIds.ifEmpty { null }
+            )
+        )
+    }.getOrNull()
 
     suspend fun createPost(
         type: PostType,

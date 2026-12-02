@@ -55,6 +55,7 @@ class CreateViewModel(app: Application) : AndroidViewModel(app) {
                         _media.value = _media.value.map {
                             if (it.uri == uri) it.copy(state = UploadState.DONE, tempId = dto.id) else it
                         }
+                        persistPending()
                     }
                     .onFailure {
                         _media.value = _media.value.map {
@@ -75,6 +76,7 @@ class CreateViewModel(app: Application) : AndroidViewModel(app) {
                     _media.value = _media.value.map {
                         if (it.uri == picked.uri) it.copy(state = UploadState.DONE, tempId = dto.id) else it
                     }
+                    persistPending()
                 }
                 .onFailure {
                     _media.value = _media.value.map {
@@ -93,6 +95,7 @@ class CreateViewModel(app: Application) : AndroidViewModel(app) {
         picked.tempId?.let { id ->
             viewModelScope.launch { repo.deleteTempMedia(id) }
         }
+        persistPending()
     }
 
     // Replace the current picks with a single file (story/reel). The old
@@ -105,10 +108,13 @@ class CreateViewModel(app: Application) : AndroidViewModel(app) {
                 viewModelScope.launch { repo.deleteTempMedia(id) }
             }
         }
+        // The old staged files are gone, so the snapshot must drop them
+        // now — the new pick re-snapshots itself once its upload lands.
+        persistPending()
         addMedia(listOf(uri))
     }
 
-    fun clearMedia() {
+    fun clearMedia(persist: Boolean = true) {
         val old = _media.value
         _media.value = emptyList()
         for (picked in old) {
@@ -116,6 +122,7 @@ class CreateViewModel(app: Application) : AndroidViewModel(app) {
                 viewModelScope.launch { repo.deleteTempMedia(id) }
             }
         }
+        if (persist) persistPending()
     }
 
     // After a successful save the staged files are claimed into the post,
@@ -145,6 +152,7 @@ class CreateViewModel(app: Application) : AndroidViewModel(app) {
     // name follow automatically via the selectedPageId collector below.
     fun selectPage(page: PageDto) = viewModelScope.launch {
         repo.setPage(page.id, page.name)
+        persistPending()
     }
 
     // The selected Page's profile picture URL, from the backend pages list.
@@ -173,7 +181,7 @@ class CreateViewModel(app: Application) : AndroidViewModel(app) {
     private val _done = MutableStateFlow(false)
     val done: StateFlow<Boolean> = _done.asStateFlow()
 
-    fun setType(t: PostType) { _type.value = t; _dirty.value = true }
+    fun setType(t: PostType) { _type.value = t; _dirty.value = true; persistPending() }
 
     // The composer's text, schedule and draft flag live here (not in the
     // screen) so the activity can ask "are there unsaved changes?" and
@@ -185,26 +193,33 @@ class CreateViewModel(app: Application) : AndroidViewModel(app) {
     val caption: StateFlow<String> = _caption.asStateFlow()
     private val _schedule = MutableStateFlow<Long?>(defaultScheduleMillis())
     val schedule: StateFlow<Long?> = _schedule.asStateFlow()
+    // True once the user has picked a time themselves (date/time picker,
+    // "Next hour"). The default next-hour slot is not a choice, so a
+    // recovered draft keeps no time unless this is set.
+    private val _scheduleUserSet = MutableStateFlow(false)
     private val _saveAsDraft = MutableStateFlow(false)
     val saveAsDraft: StateFlow<Boolean> = _saveAsDraft.asStateFlow()
     private val _dirty = MutableStateFlow(false)
     val dirty: StateFlow<Boolean> = _dirty.asStateFlow()
 
-    fun setCaption(text: String) { _caption.value = text; _dirty.value = true }
-    fun setSchedule(ms: Long?) { _schedule.value = ms; _dirty.value = true }
+    fun setCaption(text: String) { _caption.value = text; _dirty.value = true; persistPending() }
+    fun setSchedule(ms: Long?) { _schedule.value = ms; _scheduleUserSet.value = true; _dirty.value = true; persistPending() }
     fun setSaveAsDraft(v: Boolean) { _saveAsDraft.value = v; _dirty.value = true }
 
     // Back to a fresh composer (Discard / Cancel / after a save). Staged
     // temp files are deleted from the server; existing media is just
     // forgotten locally — the backend only deletes files on a save. The
     // schedule resets to the next hour, the same default a fresh composer
-    // has always had.
+    // has always had. The sudden-close snapshot goes with it: the user
+    // chose to discard, so there is nothing to recover.
     fun resetComposer() {
-        clearMedia()
+        clearMedia(persist = false)
+        clearPending()
         editingPost = null
         _keptExisting.value = emptyList()
         _caption.value = ""
         _schedule.value = defaultScheduleMillis()
+        _scheduleUserSet.value = false
         _saveAsDraft.value = false
         _dirty.value = false
         _error.value = null
@@ -228,23 +243,88 @@ class CreateViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadForEdit(post: com.postscheduler.data.local.Post) {
-        clearMedia()
+        clearMedia(persist = false)
+        clearPending()
         editingPost = post
         _keptExisting.value = post.mediaList
         _type.value = post.type
         _caption.value = post.caption
         _schedule.value = post.scheduledAtMillis
+        _scheduleUserSet.value = false
         _saveAsDraft.value = false
         _dirty.value = false
         _error.value = null
     }
 
     fun clearEdit() {
-        clearMedia()
+        clearMedia(persist = false)
+        clearPending()
         editingPost = null
         _keptExisting.value = emptyList()
+        _scheduleUserSet.value = false
         _dirty.value = false
         _error.value = null
+    }
+
+    // Sudden-close snapshot: persist the unsaved new composer durably
+    // (DataStore) so a killed app can claim its staged uploads into a
+    // draft on the next launch. Only DONE uploads carry a server temp id
+    // worth keeping — one still uploading when the process dies cannot
+    // be claimed afterwards (that is the resumable-upload follow-up).
+    // Edits are never snapshotted: the post already exists on the
+    // server, so there is nothing to recover.
+    private fun persistPending() {
+        if (editingPost != null) return
+        val done = _media.value.filter { it.state == UploadState.DONE }.mapNotNull { it.tempId }
+        val caption = if (_type.value == PostType.STORY) "" else _caption.value
+        val schedule = if (_scheduleUserSet.value) _schedule.value else null
+        viewModelScope.launch {
+            repo.savePendingComposer(
+                PlannerRepository.PendingComposer(
+                    _type.value, caption, schedule, selectedPageId.value, done
+                )
+            )
+        }
+    }
+
+    private fun clearPending() {
+        viewModelScope.launch { repo.savePendingComposer(null) }
+    }
+
+    private val _recovered = MutableStateFlow<String?>(null)
+    val recoveredMessage: StateFlow<String?> = _recovered.asStateFlow()
+    fun clearRecoveredMessage() { _recovered.value = null }
+
+    private var recoveryAttempted = false
+
+    // Sudden-close recovery: if the app died with an unsaved composer,
+    // the staged uploads are still on the server — claim them into a
+    // draft so nothing has to be re-uploaded. Runs once per process
+    // start. The dialog path is untouched: this only fires when the
+    // composer was never saved or discarded, i.e. the process died
+    // first. A reel/story with anything but exactly one file falls back
+    // to a plain post, so the recovery can never fail validation.
+    fun recoverPendingDraft() = viewModelScope.launch {
+        if (recoveryAttempted) return@launch
+        recoveryAttempted = true
+        val snap = repo.pendingComposer() ?: return@launch
+        if (snap.tempMediaIds.isEmpty() && snap.caption.isBlank()) {
+            repo.savePendingComposer(null)
+            return@launch
+        }
+        val type = if ((snap.type == PostType.REEL || snap.type == PostType.STORY) && snap.tempMediaIds.size != 1) PostType.POST else snap.type
+        val dto = repo.createRemoteDraft(type, snap.caption, snap.tempMediaIds, snap.scheduledAtMillis, snap.pageId)
+            ?: return@launch // backend unreachable — keep the snapshot, retry next launch
+        repo.savePendingComposer(null)
+        repo.refreshQueue()
+        // The staged files may have expired (the server sweeps temp
+        // media after 2h): a draft with no media and no caption is
+        // worthless — delete it instead of leaving an empty card.
+        if (dto.media.isNullOrEmpty() && snap.caption.isBlank()) {
+            runCatching { repo.deletePost(dto.id) }
+            return@launch
+        }
+        _recovered.value = "Recovered your unsaved post to Drafts"
     }
 
     /** Next hourly slot today, defaulting to the next hour (min 2 min ahead is enforced by the backend). */

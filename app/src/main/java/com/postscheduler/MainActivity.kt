@@ -36,7 +36,10 @@ import androidx.navigation.compose.rememberNavController
 import com.facebook.CallbackManager
 import com.postscheduler.data.local.Post
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.postscheduler.ui.create.CreateScreen
@@ -98,6 +101,18 @@ private fun PlannerNav(fbCallbackManager: CallbackManager) {
     // — the dialog asks whether to save, discard, or stay.
     var pendingTab by remember { mutableStateOf<Tab?>(null) }
 
+    // Sudden-close recovery: if the app died with an unsaved composer,
+    // claim its staged uploads into a draft once, on this cold start.
+    // The snackbar tells the user where it went.
+    val snackbarHostState = remember { SnackbarHostState() }
+    val recoveredMessage by createVm.recoveredMessage.collectAsState()
+    LaunchedEffect(Unit) { createVm.recoverPendingDraft() }
+    LaunchedEffect(recoveredMessage) {
+        val msg = recoveredMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        createVm.clearRecoveredMessage()
+    }
+
     fun switchTab(tab: Tab) {
         nav.popBackStack(nav.graph.startDestinationId, inclusive = false, saveState = true)
         nav.navigate(tab.route) {
@@ -107,6 +122,7 @@ private fun PlannerNav(fbCallbackManager: CallbackManager) {
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {

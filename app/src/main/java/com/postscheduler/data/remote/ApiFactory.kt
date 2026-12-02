@@ -19,6 +19,10 @@ private val Context.dataStore by preferencesDataStore("planner_settings")
 private val BACKEND_URL_KEY = stringPreferencesKey("backend_url")
 private val PAGE_ID_KEY = stringPreferencesKey("page_id")
 private val PAGE_NAME_KEY = stringPreferencesKey("page_name")
+// Sudden-close snapshot: the unsaved composer's staged temp-media ids
+// (plus type/caption/time/Page), so a killed app can claim them into a
+// draft on the next launch instead of losing the uploads.
+private val PENDING_COMPOSER_KEY = stringPreferencesKey("pending_composer")
 
 class SettingsStore(private val context: Context) {
     val backendUrl: Flow<String> = context.dataStore.data.map {
@@ -39,6 +43,18 @@ class SettingsStore(private val context: Context) {
     }
     fun currentPageId(): String? = runBlocking { pageId.first() }
     fun currentPageName(): String? = runBlocking { pageName.first() }
+
+    // Sudden-close snapshot (see PENDING_COMPOSER_KEY): one JSON string,
+    // or null when there is nothing pending. Written the moment a staged
+    // upload completes, so it is already durable if the process dies.
+    suspend fun savePendingComposer(json: String?) {
+        context.dataStore.edit {
+            if (json == null) it.remove(PENDING_COMPOSER_KEY) else it[PENDING_COMPOSER_KEY] = json
+        }
+    }
+
+    suspend fun pendingComposerJson(): String? =
+        context.dataStore.data.map { it[PENDING_COMPOSER_KEY] }.first()
 }
 
 object ApiFactory {
