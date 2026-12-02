@@ -127,6 +127,73 @@ function detectMime(filePath) {
   return null;
 }
 
+// Facebook rejects any photo over 10 MB through the Graph API (error 100
+// "Invalid parameter") — a phone photo straight off the camera is routinely
+// 11+ MB at 8192x6144, and the scheduled post just fails with no usable
+// detail. Downscale an oversized photo to 2048px on the longest edge (the
+// largest size Facebook displays in the feed) before it is stored, so a
+// too-big photo can never reach the publish step. Runs on the file multer
+// just saved, before the bucket uploads, so the local copy and both durable
+// copies are the downscaled version. Photos already within the limits are
+// left untouched — no re-encode, no quality loss.
+const FB_PHOTO_MAX_BYTES = 10 * 1024 * 1024;
+const FB_PHOTO_SAFE_BYTES = Math.floor(FB_PHOTO_MAX_BYTES * 0.95);
+const FB_PHOTO_MAX_EDGE = 2048;
+
+function photoDimensions(filePath) {
+  return new Promise((resolve) => {
+    execFile('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', filePath], (err, out) => {
+      if (err) return resolve(null);
+      const m = /(\d+),(\d+)/.exec(out);
+      resolve(m ? { width: Number(m[1]), height: Number(m[2]) } : null);
+    });
+  });
+}
+
+function ffmpegResize(src, dst, toJpeg) {
+  const args = ['-y', '-i', src, '-vf', `scale=${FB_PHOTO_MAX_EDGE}:${FB_PHOTO_MAX_EDGE}:force_original_aspect_ratio=decrease`];
+  if (toJpeg) args.push('-q:v', '2');
+  args.push(dst);
+  return new Promise((resolve) => {
+    execFile('ffmpeg', args, (err) => resolve(!err));
+  });
+}
+
+// Resize a photo that would exceed Facebook's limits, in place. Returns
+// the photo's effective mimetype — unchanged unless the fallback converted
+// it to JPEG. A failure at any step leaves the original file untouched.
+async function downscalePhotoIfNeeded(filePath, mimetype) {
+  const mime = (mimetype && mimetype !== 'application/octet-stream') ? mimetype : detectMime(filePath);
+  if (!mime || !mime.startsWith('image/')) return mimetype;
+  let size;
+  try { size = fs.statSync(filePath).size; } catch { return mimetype; }
+  const dims = await photoDimensions(filePath);
+  const maxEdge = dims ? Math.max(dims.width, dims.height) : 0;
+  if (size <= FB_PHOTO_SAFE_BYTES && maxEdge <= FB_PHOTO_MAX_EDGE) return mimetype;
+  const tmp = `${filePath}.downscaled`;
+  if (!await ffmpegResize(filePath, tmp, mime === 'image/jpeg')) {
+    try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+    return mimetype;
+  }
+  let newMime = mime;
+  let newSize;
+  try { newSize = fs.statSync(tmp).size; } catch { return mimetype; }
+  // A dense PNG can still exceed the limit at 2048px — fall back to JPEG,
+  // which Facebook displays photos as anyway.
+  if (newSize > FB_PHOTO_SAFE_BYTES && mime !== 'image/jpeg') {
+    const jpgTmp = `${filePath}.downscaled.jpg`;
+    if (await ffmpegResize(filePath, jpgTmp, true)) {
+      try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+      try { fs.renameSync(jpgTmp, tmp); newMime = 'image/jpeg'; newSize = fs.statSync(tmp).size; } catch { try { fs.unlinkSync(jpgTmp); } catch { /* already gone */ } return mimetype; }
+    } else {
+      try { fs.unlinkSync(jpgTmp); } catch { /* already gone */ }
+    }
+  }
+  try { fs.renameSync(tmp, filePath); } catch { try { fs.unlinkSync(tmp); } catch { /* already gone */ } return mimetype; }
+  console.log(`[media] downscaled photo ${path.basename(filePath)}: ${size} bytes${dims ? `, ${dims.width}x${dims.height}` : ''} -> ${newSize} bytes, max edge ${FB_PHOTO_MAX_EDGE}`);
+  return newMime;
+}
+
 function mediaFor(post) {
   const base = publicBaseUrl();
   return (post.mediaFiles || []).map((f) => {
@@ -165,14 +232,17 @@ async function addTempMedia(file) {
     path: file.path, filename: file.originalname, mimetype: file.mimetype,
     objectName, createdAt: new Date().toISOString(),
   };
+  // A photo over Facebook's 10 MB limit would fail at publish time — shrink
+  // it now, so the stored copy (local + both buckets) is already within limits.
+  entry.mimetype = await downscalePhotoIfNeeded(file.path, file.mimetype);
   try {
-    await mediaStore.uploadToOracle(objectName, file.path, file.mimetype);
+    await mediaStore.uploadToOracle(objectName, file.path, entry.mimetype);
   } catch (e) {
     console.error('[media] Oracle bucket upload failed:', e.message);
   }
   if (mediaStore.neonConfigured()) {
     try {
-      await mediaStore.uploadToNeon(objectName, file.path, file.mimetype);
+      await mediaStore.uploadToNeon(objectName, file.path, entry.mimetype);
     } catch (e) {
       console.error('[media] Neon S3 upload failed:', e.message);
     }
@@ -214,14 +284,17 @@ async function addMedia(post, file) {
     path: file.path, filename: file.originalname, mimetype: file.mimetype,
     objectName,
   };
+  // A photo over Facebook's 10 MB limit would fail at publish time — shrink
+  // it now, so the stored copy (local + both buckets) is already within limits.
+  entry.mimetype = await downscalePhotoIfNeeded(file.path, file.mimetype);
   try {
-    await mediaStore.uploadToOracle(objectName, file.path, file.mimetype);
+    await mediaStore.uploadToOracle(objectName, file.path, entry.mimetype);
   } catch (e) {
     console.error('[media] Oracle bucket upload failed:', e.message);
   }
   if (mediaStore.neonConfigured()) {
     try {
-      await mediaStore.uploadToNeon(objectName, file.path, file.mimetype);
+      await mediaStore.uploadToNeon(objectName, file.path, entry.mimetype);
     } catch (e) {
       console.error('[media] Neon S3 upload failed:', e.message);
     }
