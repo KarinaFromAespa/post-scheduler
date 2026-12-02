@@ -170,7 +170,10 @@ async function downscalePhotoIfNeeded(filePath, mimetype) {
   const dims = await photoDimensions(filePath);
   const maxEdge = dims ? Math.max(dims.width, dims.height) : 0;
   if (size <= FB_PHOTO_SAFE_BYTES && maxEdge <= FB_PHOTO_MAX_EDGE) return mimetype;
-  const tmp = `${filePath}.downscaled`;
+  // ffmpeg picks the output format from the filename extension, and the
+  // stored files have none — give the temp file the right extension.
+  const outExt = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : mime === 'image/gif' ? 'gif' : 'jpg';
+  let tmp = `${filePath}.downscaled.${outExt}`;
   if (!await ffmpegResize(filePath, tmp, mime === 'image/jpeg')) {
     try { fs.unlinkSync(tmp); } catch { /* already gone */ }
     return mimetype;
@@ -184,7 +187,9 @@ async function downscalePhotoIfNeeded(filePath, mimetype) {
     const jpgTmp = `${filePath}.downscaled.jpg`;
     if (await ffmpegResize(filePath, jpgTmp, true)) {
       try { fs.unlinkSync(tmp); } catch { /* already gone */ }
-      try { fs.renameSync(jpgTmp, tmp); newMime = 'image/jpeg'; newSize = fs.statSync(tmp).size; } catch { try { fs.unlinkSync(jpgTmp); } catch { /* already gone */ } return mimetype; }
+      tmp = jpgTmp;
+      newMime = 'image/jpeg';
+      try { newSize = fs.statSync(tmp).size; } catch { return mimetype; }
     } else {
       try { fs.unlinkSync(jpgTmp); } catch { /* already gone */ }
     }
