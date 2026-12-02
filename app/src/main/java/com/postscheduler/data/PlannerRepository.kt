@@ -110,14 +110,22 @@ class PlannerRepository(context: Context) {
         // PUBLISHED (and leave the queue) and failed ones become FAILED
         // (and keep their Retry). Fall back to /api/queue if the backend
         // does not have /api/posts yet.
-        val dtos = runCatching { api().allPosts() }
-            .getOrElse { runCatching { api().queue() }.getOrNull() } ?: return
+        val allDtos = runCatching { api().allPosts() }.getOrNull()
+        // Fall back to /api/queue if the backend does not have /api/posts
+        // yet — but a queue-only pull cannot prune, it only sees
+        // scheduled posts, so the prune below runs on a full pull only.
+        val dtos = allDtos ?: runCatching { api().queue() }.getOrNull() ?: return
         dtos.forEach { dto ->
             // A post created in the app first lives under a random local
             // id; the backend pull keys it by the backend id. Drop the
             // stale local row first, or the same post shows twice.
             dao.deleteDuplicatesForBackendId(dto.id)
             dao.upsert(dto.toLocal())
+        }
+        if (allDtos != null) {
+            val liveIds = allDtos.map { it.id }.toSet()
+            if (liveIds.isEmpty()) dao.deleteAllBackedPosts()
+            else dao.deleteStalePosts(liveIds)
         }
     }
 

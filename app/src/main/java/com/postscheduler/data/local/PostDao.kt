@@ -39,4 +39,15 @@ interface PostDao {
      * scheduled post shows up twice in the queue. */
     @Query("DELETE FROM posts WHERE backendId = :backendId AND id != :backendId")
     suspend fun deleteDuplicatesForBackendId(backendId: String)
+
+    // Prune local rows the server no longer has — e.g. a post deleted
+    // from the website, another client, or the API. Without this, a
+    // server-side delete leaves a ghost in the app forever, because the
+    // sync only upserts. Local-only rows (backendId null — created
+    // offline, not synced yet) are never pruned.
+    @Query("DELETE FROM posts WHERE backendId IS NOT NULL AND backendId NOT IN (:ids)")
+    suspend fun deleteStalePosts(ids: Set<String>)
+
+    @Query("DELETE FROM posts WHERE backendId IS NOT NULL")
+    suspend fun deleteAllBackedPosts()
 }
