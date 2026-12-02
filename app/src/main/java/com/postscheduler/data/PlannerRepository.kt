@@ -192,7 +192,9 @@ class PlannerRepository(context: Context) {
         return runCatching {
             val o = JSONObject(raw)
             PendingComposer(
-                type = PostType.valueOf(o.optString("type", "POST")),
+                // Uppercase-tolerant: a hand-written or older snapshot
+                // with a lowercase type must not silently kill recovery.
+                type = runCatching { PostType.valueOf(o.optString("type", "POST").uppercase()) }.getOrDefault(PostType.POST),
                 caption = o.optString("caption", ""),
                 scheduledAtMillis = if (o.isNull("scheduledAt")) null else o.optLong("scheduledAt"),
                 pageId = if (o.isNull("pageId")) null else o.optString("pageId"),

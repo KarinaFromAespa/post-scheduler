@@ -314,7 +314,10 @@ class CreateViewModel(app: Application) : AndroidViewModel(app) {
         }
         val type = if ((snap.type == PostType.REEL || snap.type == PostType.STORY) && snap.tempMediaIds.size != 1) PostType.POST else snap.type
         val dto = repo.createRemoteDraft(type, snap.caption, snap.tempMediaIds, snap.scheduledAtMillis, snap.pageId)
-            ?: return@launch // backend unreachable — keep the snapshot, retry next launch
+            ?: run {
+                android.util.Log.w("RecoverDraft", "backend unreachable, snapshot kept for next launch")
+                return@launch // backend unreachable — keep the snapshot, retry next launch
+            }
         repo.savePendingComposer(null)
         repo.refreshQueue()
         // The staged files may have expired (the server sweeps temp
@@ -325,6 +328,7 @@ class CreateViewModel(app: Application) : AndroidViewModel(app) {
             return@launch
         }
         _recovered.value = "Recovered your unsaved post to Drafts"
+        android.util.Log.i("RecoverDraft", "recovered draft ${dto.id} with ${dto.media?.size ?: 0} file(s)")
     }
 
     /** Next hourly slot today, defaulting to the next hour (min 2 min ahead is enforced by the backend). */
